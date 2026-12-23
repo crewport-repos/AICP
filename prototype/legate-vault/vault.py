@@ -1,26 +1,40 @@
 """Legate shared secure vault prototype. Synthetic data only.
 
-Reference implementation of the acceptance test in crewport-repos/AICP
-issue #10. Not production code. Properties demonstrated:
+Partial prototype of the key-wrap, messaging, and removal steps of the
+acceptance test in crewport-repos/AICP issue #10. Not production code,
+and not a reference implementation of the full acceptance test:
+passkey enrollment, member acceptance flow, inbox, and handoff are not
+implemented. See README.md for the exact claim boundary.
+
+Properties demonstrated by the tests:
 
 - Per-library group key, wrapped to each member agent key (X25519 ECDH,
-  HKDF-SHA256, AES-256-GCM wrap).
-- Ciphertext only at rest: the vault store holds wrapped keys, signed
-  envelopes, and ciphertext. No plaintext, no private keys.
+  HKDF-SHA256, AES-256-GCM wrap). Each wrap is signed by the owner and
+  binds library, membership version, and member id.
+- The vault object holds no raw group key after setup. Send and
+  receive unwrap the caller's own wrapped key. The store dump holds
+  public cards, signed wrapped keys, signed envelopes, and the audit
+  log. Routing and audit metadata are readable; payloads are
+  ciphertext. Recipient is routing, not confidentiality: every current
+  member can decrypt every message in a key version they hold.
+- Membership changes require the recorded owner, authenticated against
+  the stored public card. Duplicate member ids are rejected. Joining
+  and removal both rotate the group key before the next write.
 - Signed messages binding sender, recipient, library, membership
-  version, message id, and payload (Ed25519). Replay rejected.
-- Acknowledgement as a signed envelope referencing the message id.
-- Removal rekeys the library before the next write. A removed member
-  holding the old group key cannot decrypt new messages. Removal
-  protects future writes only; it cannot recall plaintext or keys a
-  member already copied.
-- Member-visible audit log of enrollment, invite, message,
-  acknowledgement, removal, and rekey.
+  version, message id, and payload (Ed25519). Replay is rejected
+  within one process; the seen-message set is not persisted.
+- Acknowledgement only for a message the signer actually received,
+  with a verifier for the original sender.
+- Removal protects future writes only. It cannot recall plaintext or
+  keys a member already copied. Historical envelopes stay readable by
+  remaining members through per-version wrapped keys and member cards.
+- Audit entries are hash-chained and signed by the acting member;
+  verify_audit checks both.
 
-Out of scope for the prototype, tracked in issue #10: passkey unlock of
-a member wrapping key (WebAuthn PRF or equivalent), agent key custody
-behind an isolated broker, search and indexing plaintext exposure,
-recovery by recovery code or second-member re-wrap.
+Out of scope, tracked in issue #10: passkey unlock of a member
+wrapping key (WebAuthn PRF or equivalent), agent key custody behind
+an isolated broker, authenticated roster distribution, search and
+indexing plaintext exposure, recovery paths.
 
 Attribution: Human-Curated, AI-Enabled.
 """
@@ -93,92 +107,160 @@ class AgentIdentity:
         return b64(self.sign_key.sign(payload))
 
 
-def wrap_group_key(group_key: bytes, member_wrap_pub_b64: str, context: bytes) -> dict:
+def _wrap_context(library_id: str, version: int, member_id: str) -> bytes:
+    return canonical(
+        {"library": library_id, "membership_version": version, "member": member_id}
+    )
+
+
+def wrap_group_key(
+    group_key: bytes, member_card: dict, owner: AgentIdentity,
+    library_id: str, version: int,
+) -> dict:
+    context = _wrap_context(library_id, version, member_card["agent_id"])
     ephemeral = X25519PrivateKey.generate()
     shared = ephemeral.exchange(
-        X25519PublicKey.from_public_bytes(unb64(member_wrap_pub_b64))
+        X25519PublicKey.from_public_bytes(unb64(member_card["wrap_pub"]))
     )
     kek = HKDF(
-        algorithm=hashes.SHA256(), length=32, salt=None, info=b"legate-vault-wrap" + context
+        algorithm=hashes.SHA256(), length=32, salt=None,
+        info=b"legate-vault-wrap" + context,
     ).derive(shared)
     nonce = os.urandom(12)
-    ciphertext = AESGCM(kek).encrypt(nonce, group_key, context)
-    return {
+    wrapped = {
+        "member": member_card["agent_id"],
+        "membership_version": version,
         "ephemeral_pub": b64(
             ephemeral.public_key().public_bytes(
                 serialization.Encoding.Raw, serialization.PublicFormat.Raw
             )
         ),
         "nonce": b64(nonce),
-        "ciphertext": b64(ciphertext),
+        "ciphertext": b64(AESGCM(kek).encrypt(nonce, group_key, context)),
     }
+    wrapped["issuer"] = owner.agent_id
+    wrapped["signature"] = owner.sign(canonical(wrapped))
+    return wrapped
 
 
-def unwrap_group_key(wrapped: dict, member: AgentIdentity, context: bytes) -> bytes:
+def unwrap_group_key(
+    wrapped: dict, member: AgentIdentity, owner_card: dict, library_id: str
+) -> bytes:
+    if wrapped["member"] != member.agent_id:
+        raise ValueError("wrapped key issued to another member")
+    signed = {k: v for k, v in wrapped.items() if k != "signature"}
+    Ed25519PublicKey.from_public_bytes(unb64(owner_card["sign_pub"])).verify(
+        unb64(wrapped["signature"]), canonical(signed)
+    )
+    context = _wrap_context(library_id, wrapped["membership_version"], member.agent_id)
     shared = member.wrap_key.exchange(
         X25519PublicKey.from_public_bytes(unb64(wrapped["ephemeral_pub"]))
     )
     kek = HKDF(
-        algorithm=hashes.SHA256(), length=32, salt=None, info=b"legate-vault-wrap" + context
+        algorithm=hashes.SHA256(), length=32, salt=None,
+        info=b"legate-vault-wrap" + context,
     ).derive(shared)
-    return AESGCM(kek).decrypt(unb64(wrapped["nonce"]), unb64(wrapped["ciphertext"]), context)
+    return AESGCM(kek).decrypt(
+        unb64(wrapped["nonce"]), unb64(wrapped["ciphertext"]), context
+    )
 
 
 class Vault:
-    """Ciphertext-only vault store, the shape a repository would hold."""
+    """Vault store: public cards, signed wraps, envelopes, audit log.
+
+    Holds no raw group key. Callers unwrap their own wrapped key for
+    each operation, so running this object alone grants no plaintext.
+    """
 
     def __init__(self, library_id: str, owner: AgentIdentity):
         self.library_id = library_id
+        self.owner_id = owner.agent_id
         self.membership_version = 1
-        self.members: dict[str, dict] = {}  # agent_id -> public card
-        self.wrapped_keys: dict[str, dict] = {}  # agent_id -> wrapped group key
+        # version -> {agent_id: public card}; kept for historical reads
+        self.rosters: dict[int, dict[str, dict]] = {}
+        # version -> {agent_id: signed wrapped key}
+        self.wrapped_keys: dict[int, dict[str, dict]] = {}
         self.envelopes: list[dict] = []
         self.audit: list[dict] = []
         self._seen_message_ids: set[str] = set()
-        self._group_key = AESGCM.generate_key(bit_length=256)
-        self._add_member(owner, actor=owner.agent_id, event="enroll")
+        self._received: dict[str, dict] = {}
+        group_key = AESGCM.generate_key(bit_length=256)
+        card = owner.public_card()
+        self.rosters[1] = {owner.agent_id: card}
+        self.wrapped_keys[1] = {
+            owner.agent_id: wrap_group_key(group_key, card, owner, library_id, 1)
+        }
+        self._log("enroll", actor=owner, subject=owner.agent_id)
 
     # -- membership -----------------------------------------------------
 
-    def _context(self) -> bytes:
-        return canonical(
-            {"library": self.library_id, "membership_version": self.membership_version}
-        )
+    @property
+    def members(self) -> dict[str, dict]:
+        return self.rosters[self.membership_version]
 
-    def _add_member(self, agent: AgentIdentity, actor: str, event: str) -> None:
-        card = agent.public_card()
-        self.members[agent.agent_id] = card
-        self.wrapped_keys[agent.agent_id] = wrap_group_key(
-            self._group_key, card["wrap_pub"], self._context()
-        )
-        self._log(event, actor=actor, subject=agent.agent_id)
+    def _authenticate(self, agent: AgentIdentity) -> dict:
+        card = self.members.get(agent.agent_id)
+        if card is None:
+            raise PermissionError(f"{agent.agent_id} is not a current member")
+        if card != agent.public_card():
+            raise PermissionError("presented keys do not match the stored card")
+        return card
+
+    def _require_owner(self, agent: AgentIdentity) -> None:
+        self._authenticate(agent)
+        if agent.agent_id != self.owner_id:
+            raise PermissionError("membership changes require the owner")
+
+    def _rotate(self, owner: AgentIdentity, roster: dict[str, dict]) -> None:
+        """New membership version, fresh group key, signed wraps."""
+        self.membership_version += 1
+        group_key = AESGCM.generate_key(bit_length=256)
+        self.rosters[self.membership_version] = roster
+        self.wrapped_keys[self.membership_version] = {
+            member_id: wrap_group_key(
+                group_key, card, owner, self.library_id, self.membership_version
+            )
+            for member_id, card in roster.items()
+        }
 
     def invite(self, owner: AgentIdentity, invitee: AgentIdentity) -> None:
-        self._require_member(owner.agent_id)
-        self._add_member(invitee, actor=owner.agent_id, event="invite")
+        self._require_owner(owner)
+        if invitee.agent_id in self.members:
+            raise ValueError(f"duplicate member id {invitee.agent_id}")
+        roster = dict(self.members)
+        roster[invitee.agent_id] = invitee.public_card()
+        self._rotate(owner, roster)
+        self._log("invite", actor=owner, subject=invitee.agent_id)
+        self._log("rekey", actor=owner, subject=self.library_id)
 
     def remove(self, owner: AgentIdentity, agent_id: str) -> None:
-        """Remove a member and rekey before any further write."""
-        self._require_member(owner.agent_id)
+        self._require_owner(owner)
+        if agent_id == self.owner_id:
+            raise ValueError("owner removal needs an ownership transfer first")
         if agent_id not in self.members:
             raise KeyError(agent_id)
-        del self.members[agent_id]
-        self.membership_version += 1
-        self._group_key = AESGCM.generate_key(bit_length=256)
-        self.wrapped_keys = {
-            member_id: wrap_group_key(
-                self._group_key, card["wrap_pub"], self._context()
+        roster = {k: v for k, v in self.members.items() if k != agent_id}
+        self._rotate(owner, roster)
+        self._log("remove", actor=owner, subject=agent_id)
+        self._log("rekey", actor=owner, subject=self.library_id)
+
+    # -- keys -------------------------------------------------------------
+
+    def _key_for(self, agent: AgentIdentity, version: int) -> bytes:
+        wrapped = self.wrapped_keys[version].get(agent.agent_id)
+        if wrapped is None:
+            raise PermissionError(
+                f"{agent.agent_id} holds no key for version {version}"
             )
-            for member_id, card in self.members.items()
-        }
-        self._log("remove", actor=owner.agent_id, subject=agent_id)
-        self._log("rekey", actor=owner.agent_id, subject=self.library_id)
+        owner_card = self.rosters[version][self.owner_id]
+        return unwrap_group_key(wrapped, agent, owner_card, self.library_id)
 
     # -- messages --------------------------------------------------------
 
     def send(self, sender: AgentIdentity, recipient_id: str, plaintext: str) -> dict:
-        self._require_member(sender.agent_id)
-        self._require_member(recipient_id)
+        self._authenticate(sender)
+        if recipient_id not in self.members:
+            raise PermissionError(f"{recipient_id} is not a current member")
         message_id = uuid.uuid4().hex
         nonce = os.urandom(12)
         header = {
@@ -190,32 +272,33 @@ class Vault:
             "recipient": recipient_id,
             "nonce": b64(nonce),
         }
-        ciphertext = AESGCM(self._group_key).encrypt(
+        group_key = self._key_for(sender, self.membership_version)
+        ciphertext = AESGCM(group_key).encrypt(
             nonce, plaintext.encode(), canonical(header)
         )
         envelope = dict(header, ciphertext=b64(ciphertext))
         envelope["signature"] = sender.sign(canonical(envelope))
         self.envelopes.append(envelope)
-        self._log("message", actor=sender.agent_id, subject=message_id)
+        self._log("message", actor=sender, subject=message_id)
         return envelope
 
     def receive(self, recipient: AgentIdentity, envelope: dict) -> str:
-        """Verify signature, membership, replay, then decrypt."""
-        self._require_member(recipient.agent_id)
+        self._authenticate(recipient)
+        if envelope.get("kind") != "message":
+            raise ValueError("not a message envelope")
         if envelope["recipient"] != recipient.agent_id:
             raise ValueError("envelope addressed to another agent")
         if envelope["message_id"] in self._seen_message_ids:
             raise ValueError("replay rejected")
-        sender_card = self.members.get(envelope["sender"])
+        version = envelope["membership_version"]
+        sender_card = self.rosters.get(version, {}).get(envelope["sender"])
         if sender_card is None:
-            raise ValueError("sender is not a current member")
+            raise ValueError("sender was not a member at that version")
         signed = {k: v for k, v in envelope.items() if k != "signature"}
         Ed25519PublicKey.from_public_bytes(unb64(sender_card["sign_pub"])).verify(
             unb64(envelope["signature"]), canonical(signed)
         )
-        group_key = unwrap_group_key(
-            self.wrapped_keys[recipient.agent_id], recipient, self._context()
-        )
+        group_key = self._key_for(recipient, version)
         header = {k: envelope[k] for k in (
             "kind", "library", "membership_version", "message_id",
             "sender", "recipient", "nonce",
@@ -224,33 +307,84 @@ class Vault:
             unb64(envelope["nonce"]), unb64(envelope["ciphertext"]), canonical(header)
         )
         self._seen_message_ids.add(envelope["message_id"])
+        self._received[envelope["message_id"]] = envelope
         return plaintext.decode()
 
     def acknowledge(self, recipient: AgentIdentity, envelope: dict) -> dict:
-        self._require_member(recipient.agent_id)
+        """Acknowledge only a message this signer actually received."""
+        self._authenticate(recipient)
+        message_id = envelope.get("message_id")
+        if message_id not in self._received:
+            raise ValueError("cannot acknowledge a message not received")
+        original = self._received[message_id]
+        if original["recipient"] != recipient.agent_id:
+            raise ValueError("only the addressed recipient can acknowledge")
         ack = {
             "kind": "ack",
             "library": self.library_id,
             "membership_version": self.membership_version,
-            "message_id": envelope["message_id"],
+            "message_id": message_id,
             "sender": recipient.agent_id,
-            "recipient": envelope["sender"],
+            "recipient": original["sender"],
         }
         ack["signature"] = recipient.sign(canonical(ack))
         self.envelopes.append(ack)
-        self._log("ack", actor=recipient.agent_id, subject=envelope["message_id"])
+        self._log("ack", actor=recipient, subject=message_id)
         return ack
 
-    # -- store view --------------------------------------------------------
+    def verify_ack(self, sender: AgentIdentity, ack: dict) -> bool:
+        """Original sender verifies a signed acknowledgement."""
+        self._authenticate(sender)
+        if ack.get("kind") != "ack" or ack.get("recipient") != sender.agent_id:
+            raise ValueError("acknowledgement not addressed to this sender")
+        original = next(
+            (e for e in self.envelopes
+             if e.get("kind") == "message" and e["message_id"] == ack["message_id"]),
+            None,
+        )
+        if original is None or original["sender"] != sender.agent_id:
+            raise ValueError("no matching sent message")
+        if original["recipient"] != ack["sender"]:
+            raise ValueError("acknowledgement from the wrong member")
+        acker_card = self.rosters[original["membership_version"]][ack["sender"]]
+        signed = {k: v for k, v in ack.items() if k != "signature"}
+        Ed25519PublicKey.from_public_bytes(unb64(acker_card["sign_pub"])).verify(
+            unb64(ack["signature"]), canonical(signed)
+        )
+        return True
+
+    # -- audit and store view ----------------------------------------------
+
+    def verify_audit(self) -> bool:
+        prev = "genesis"
+        for entry in self.audit:
+            body = {k: v for k, v in entry.items() if k not in ("hash", "signature")}
+            digest = hashlib.sha256(prev.encode() + canonical(body)).hexdigest()
+            if digest != entry["hash"]:
+                return False
+            card = self.rosters[entry["membership_version"]].get(entry["actor"])
+            if card is None:
+                return False
+            try:
+                Ed25519PublicKey.from_public_bytes(unb64(card["sign_pub"])).verify(
+                    unb64(entry["signature"]), entry["hash"].encode()
+                )
+            except Exception:
+                return False
+            prev = entry["hash"]
+        return True
 
     def store_dump(self) -> str:
         """Everything at rest, as a repository inspection would see it."""
         return json.dumps(
             {
                 "library": self.library_id,
+                "owner": self.owner_id,
                 "membership_version": self.membership_version,
-                "members": self.members,
-                "wrapped_keys": self.wrapped_keys,
+                "rosters": {str(k): v for k, v in self.rosters.items()},
+                "wrapped_keys": {
+                    str(k): v for k, v in self.wrapped_keys.items()
+                },
                 "envelopes": self.envelopes,
                 "audit": self.audit,
             },
@@ -258,19 +392,16 @@ class Vault:
             sort_keys=True,
         )
 
-    def _require_member(self, agent_id: str) -> None:
-        if agent_id not in self.members:
-            raise PermissionError(f"{agent_id} is not a current member")
-
-    def _log(self, event: str, actor: str, subject: str) -> None:
+    def _log(self, event: str, actor: AgentIdentity, subject: str) -> None:
         entry = {
             "seq": len(self.audit) + 1,
             "ts": int(time.time()),
             "event": event,
-            "actor": actor,
+            "actor": actor.agent_id,
             "subject": subject,
             "membership_version": self.membership_version,
         }
         prev = self.audit[-1]["hash"] if self.audit else "genesis"
         entry["hash"] = hashlib.sha256(prev.encode() + canonical(entry)).hexdigest()
+        entry["signature"] = actor.sign(entry["hash"].encode())
         self.audit.append(entry)
